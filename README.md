@@ -163,11 +163,15 @@ the newest mtime, with session start time as fallback. Idle conversations are re
 does not establish completed work. Dirty/unmerged work, symlink targets, live
 worktrees, and HQ memory are protected. Busy sessions, sessions inside the HQ
 checkout (also through symlinks), and the janitor's own ancestor processes are
-never stopped. The brief states the current stop/report-only policy; hiding old
+never stopped. When running HQ from a pinned checkout, set
+`HQ_JANITOR_PROTECTED_CHECKOUT` to the original checkout to protect its sessions
+and memory as well. The brief states the current stop/report-only policy; hiding old
 interactive rows in session displays still uses 24h. Configure the `HQ_*` thresholds listed
 in [config.example.env](config.example.env). Each external janitor call has a
 timeout, scans use four workers with a five-second repository budget, and each
-invocation queries Claude's agents only once. Janitor runs at low CPU/I/O priority,
+invocation queries Claude's agents only once. Metadata errors are reported and
+leave a failing status. Scheduled cache GC still runs under its own lock and
+timeout. Janitor runs at low CPU/I/O priority,
 holds an exclusive flock, and logs applied actions to
 `${XDG_STATE_HOME:-~/.local/state}/claude-hq/janitor.log` (1 MiB rotation, one backup).
 
@@ -193,23 +197,24 @@ Agent builds refill caches quickly (Go build cache, per-epic Cargo target dirs,
 Go temp dirs, Docker build cache). `hq gc` prints a dry-run plan; `hq gc --apply`
 deletes. Both exit at once unless root disk use is at least `HQ_GC_DISK_PCT`
 (default 70) or `~/.cache/go-build` exceeds `HQ_GC_GO_GB` (default 10); `--force`
-skips this gate only.
+skips this gate only. The cache path is `$XDG_CACHE_HOME/go-build` when
+`XDG_CACHE_HOME` is set.
 
 | Target | Rule |
 |---|---|
-| `$XDG_CACHE_HOME/go-build` (default `~/.cache`) | Entries unused for `HQ_GC_GO_AGE_H` (24; Go refreshes mtime on use) are trimmed; the whole cache is wiped only if still over `HQ_GC_GO_GB`, since a wipe forces slow cgo rebuilds |
-| `$XDG_CACHE_HOME/*-target` | Removed when nothing inside changed for `HQ_GC_IDLE_MINUTES` (60) |
+| `$XDG_CACHE_HOME/go-build` (default `~/.cache`) | Trim entries unused for `HQ_GC_GO_AGE_H` (24). `HQ_GC_GO_GB` triggers GC and fresh entries survive regardless of size. Go manages a separate configured `GOCACHE`, including on another drive. |
+| `$XDG_CACHE_HOME/*-target` | Remove project targets idle for `HQ_GC_IDLE_MINUTES` (60). Dotfiles manages the shared `cargo-target` directory. |
 | `$XDG_CACHE_HOME/tmp/go-build*` | Same idle rule |
-| Docker | `docker builder prune -f`, `docker image prune -f` (dangling only; never volumes) |
+| Docker | Use `HQ_GC_DOCKER_SOCKET` (`/var/run/docker.sock`). Prune dangling images older than `HQ_GC_DOCKER_IMAGE_AGE_H` (168), and BuildKit cache unused for `HQ_GC_DOCKER_BUILD_AGE_H` (168) when above `HQ_GC_DOCKER_BUILD_GB` (20 GiB). Containers and volumes are kept. |
 | Worktrees in HQ_ROOTS projects | The janitor's rule: clean, merged into the default branch, unlocked, idle `HQ_WORKTREE_HOURS`, and not the cwd of any process |
 
 Every run, gated or not, also reports (never kills) orphaned processes: PPID 1,
 up at least `HQ_GC_ORPHAN_HOURS` (6) and at least `HQ_GC_ORPHAN_CPU` (80) % CPU,
 such as a stray `superorchestrator tui`.
 
-Build caches are skipped entirely while any `cargo`, `rustc`, `go build|test|run|install|vet|generate`,
-or `docker [compose|buildx] build` process of the user runs. Symlinks are never
-followed and nothing outside the cache directory is deleted. Worktree cleanup is
+The filesystem cache pass skips cleanup while the user has an active Go or Rust
+build. Docker cleanup has its own build guard and can run during those builds.
+Symlinked cache entries are kept. Worktree cleanup is
 skipped while the janitor holds its lock. Runs take `gc.lock` (no overlap), run at
 Nice 19 / idle I/O under `HQ_GC_TIMEOUT` (900 s), log to `janitor.log`, and report
 freed space from root-disk usage before and after.
@@ -294,9 +299,9 @@ bash tests/run.sh
 claude plugin validate .
 ```
 
-Tests use a temporary HOME, Git repositories, and stubbed `claude`, `curl`,
-`systemctl`, `df`, `docker`, `pgrep`, and signals. They never start a real session, contact the
-network, or touch real Claude configuration. Plugin validation checks metadata
+Tests use a temporary HOME, Git repositories, Python 3 for a Unix socket fixture,
+and stubbed `claude`, `curl`, `systemctl`, `df`, `pgrep`, and signals. They never
+start a real session, contact the network, or touch real Claude configuration. Plugin validation checks metadata
 and packaging without starting a session. Performance coverage includes 150
 project directories x 20 transcripts, 20 repositories, and 132 branches;
 see [performance measurements](docs/performance.md).
