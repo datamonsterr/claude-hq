@@ -95,6 +95,8 @@ Janitor self-applies `nice -n 19` and `ionice -c3`. External calls have timeouts
 each repository scan are bounded to 5 seconds. Repository scans use four workers
 and `git --no-optional-locks`. A single cached `claude agents --json --all` query
 serves each invocation. Incomplete scans never authorize session/worktree removal.
+Timer invocations run independent storage GC even when janitor metadata fails.
+The timer reports metadata errors and returns a failing status.
 
 Last activity is the transcript **mtime only**, never its contents. Build one
 index per invocation with a depth-two find of `*.jsonl` under
@@ -141,8 +143,10 @@ Janitor policy:
    `HQ_TMP_PRESSURE_PCT` (70) percent full, remove user-owned files there older
    than `HQ_SYSTEM_TMP_DAYS` (2), protecting Git work and live session paths.
    Never leave the selected scratch root or `/tmp`.
-6. Never touch dirty/unmerged work or this HQ checkout's `memory/`. Metadata,
-   names, ownership and mtimes may be inspected; transcript contents are not read.
+6. Never touch dirty/unmerged work or this HQ checkout's `memory/`. The optional
+   `HQ_JANITOR_PROTECTED_CHECKOUT` is resolved to its canonical path and extends
+   session and memory protection to that checkout. Metadata, names, ownership
+   and mtimes may be inspected; transcript contents are not read.
 
 Every applied action is logged to the state directory's `janitor.log`; at 1 MiB
 rotate to `janitor.log.1`, retaining one previous log. Failed attempts are logged
@@ -150,6 +154,15 @@ as failures. Dry-run does not write action logs. The optional user service/timer
 runs every 15 minutes with Nice=19, IOSchedulingClass=idle, CPUWeight=10,
 MemoryMax=256M. Installer prints enable commands but does not enable it. Suggest
 `cleanupPeriodDays: 14` in user settings; never edit those settings automatically.
+
+`hq gc` runs under its own lock and timeout when the root disk or default Go
+cache crosses its pressure threshold, or when explicitly forced. Filesystem
+cache cleanup skips active Go/Rust builds. It trims default Go cache entries by
+age and removes idle Go scratch and project targets. The shared `cargo-target`
+and any separately configured Go cache remain under their respective owners.
+Docker uses its own build guard and an explicit local Unix socket. Cleanup is
+limited to age-filtered dangling images and age- and budget-filtered BuildKit
+cache. Worktree removal uses the same protection as janitor rule 4.
 
 ## Memory
 

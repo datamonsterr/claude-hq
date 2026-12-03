@@ -2,14 +2,14 @@
 # Bounded, parallel Git snapshots. Temporary results are discarded after each scan.
 scan_repos() {
   [[ -z $REPO_DATA ]] || return 0
-  local scan_dir files scan_base=${TMPDIR:-/tmp} scan_seconds=3600
+  local scan_dir files scan_base=${TMPDIR:-/tmp} scan_seconds=3600 status=0
   if [[ -n ${WORKTREE_CUTOFF:-} ]]; then scan_seconds=$((NOW-WORKTREE_CUTOFF)); fi
   if [[ ${HQ_JANITOR_CONTEXT:-0} == 1 && -n ${JANITOR_LOG:-} ]]; then scan_base=${JANITOR_LOG%/*}; fi
-  scan_dir=$(external mktemp -d "$scan_base/hq-scan.XXXXXX")
+  scan_dir=$(external mktemp -d "$scan_base/hq-scan.XXXXXX") || return
   if [[ $HQ_ACTION == janitor ]]; then
-    printf '%s\n' "${LIVE_CWDS[@]}" >"$scan_dir/live-cwds"
+    printf '%s\n' "${LIVE_CWDS[@]}" >"$scan_dir/live-cwds" || status=$?
   fi
-  if (( ${#REPOS[@]} )); then
+  if (( status == 0 && ${#REPOS[@]} )); then
     if ! printf '%s\0' "${REPOS[@]}" | HQ_SCAN_MODE=$HQ_ACTION HQ_WORKTREE_SCAN_SECONDS=$scan_seconds external xargs -0 -r -P 4 -n 1 \
         timeout --kill-after=1 5 "$HQ_DIR/bin/hq" _scan-repo "$scan_dir"; then
       printf 'hq: some repository scans failed or exceeded 5s; skipped incomplete snapshots\n' >&2
@@ -17,10 +17,11 @@ scan_repos() {
   fi
   files=("$scan_dir"/*.json)
   if [[ -f ${files[0]:-} ]]; then
-    REPO_DATA=$(jq -s 'sort_by(.name,.path)' "${files[@]}")
+    REPO_DATA=$(jq -s 'sort_by(.name,.path)' "${files[@]}") || status=$?
   else REPO_DATA='[]'; fi
-  external rm -f -- "$scan_dir"/repo.* "$scan_dir/live-cwds"
-  external rmdir -- "$scan_dir"
+  external rm -f -- "$scan_dir"/repo.* "$scan_dir/live-cwds" || return
+  external rmdir -- "$scan_dir" || return
+  return "$status"
 }
 
 repo_row() {

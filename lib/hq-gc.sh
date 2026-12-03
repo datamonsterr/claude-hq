@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Build-cache and worktree GC. Gated on disk pressure; build caches are never
-# touched while a build runs. Deletes only fixed cache paths under the user's
-# cache directory, plus clean merged worktrees through the janitor's checks.
+# Disk-pressure GC for local Docker, filesystem caches and merged worktrees.
 
 gc_human() {
   local kb=${1:-0}
@@ -16,11 +14,19 @@ gc_size_kb() {
   printf '%s' "${out:-0}"
 }
 
-# Prints matching build commands; exit 0 means a build is running.
-gc_active_builds() {
-  local bin='(^|[^ ]*/)'
-  command pgrep -a -u "$(id -u)" -f -- \
-    "${bin}(cargo|rustc)( |$)|${bin}go (build|test|run|install|vet|generate)( |$)|${bin}docker( compose| buildx)? build( |$)|${bin}docker-buildx( |$)"
+gc_builds_idle() {
+  local target=$1 pattern=$2 builds line status
+  if builds=$(external pgrep -a -u "$EUID" -f -- "$pattern"); then
+    while IFS= read -r line; do
+      [[ -z $line ]] || report_item "$target-builds" "skip $target: build running" "${line:0:120}"
+    done <<<"$builds"
+    return 1
+  else
+    status=$?
+    [[ $status == 1 ]] && return 0
+    report_item "$target-procs" "skip $target: build scan failed" "pgrep exited $status"
+    return 1
+  fi
 }
 
 gc_idle() {
@@ -31,8 +37,16 @@ gc_idle() {
 
 gc_remove_dir() {
   local path=$1
-  [[ -d $path && ! -L $path && $path == "$GC_CACHE/"* ]] || return 1
+  gc_cache_dir "$path" && gc_idle "$path" && gc_builds_idle 'build caches' "$GC_HOST_BUILDS" || return 1
   command rm -rf --one-file-system -- "$path"
+}
+
+gc_cache_dir() {
+  local path=$1 status=0
+  [[ -d $path && ! -L $path && $path == "$GC_CACHE/"* && ! -L $GC_CACHE ]] || return 1
+  if [[ $path == "$GC_CACHE/tmp/"* && -L $GC_CACHE/tmp ]]; then return 1; fi
+  external mountpoint -q -- "$path" || status=$?
+  [[ $status == 32 ]]  # util-linux returns 32 for a path that is not a mount point.
 }
 
 gc_dir() {
@@ -44,24 +58,25 @@ gc_dir() {
 
 # Go refreshes an entry's mtime when a build uses it, so age is "unused for".
 gc_go_old() {
-  command timeout --kill-after=1 600 find -P "$1" -mindepth 2 -maxdepth 2 -type f \
+  command timeout --kill-after=1 120 find -P "$1" -xdev -mindepth 2 -maxdepth 2 -type f \
     -mmin "+$((${HQ_GC_GO_AGE_H:-24}*60))" "${@:2}"
 }
 
-# Trim entries unused for HQ_GC_GO_AGE_H; wipe only if still over HQ_GC_GO_GB,
-# because a full wipe forces slow cgo rebuilds for every project.
+gc_go_trim() {
+  gc_cache_dir "$1" && gc_builds_idle 'build caches' "$GC_HOST_BUILDS" || return 1
+  gc_go_old "$1" -delete
+}
+
+# Only inspect the default location. Go manages other GOCACHE paths itself.
 gc_go_cache() {
-  local dir=$GC_CACHE/go-build total old rest
-  [[ -d $dir && ! -L $dir ]] || return 0
-  total=$(gc_size_kb "$dir")
-  old=$(gc_go_old "$dir" -printf '%k\n' 2>/dev/null | external awk '{s+=$1} END{print s+0}')
-  GC_PLANNED_KB=$((GC_PLANNED_KB+old))
-  janitor_action "trim go build cache $dir ($(gc_human "$old") of $(gc_human "$total"))" gc_go_old "$dir" -delete || true
-  if $JANITOR_APPLY; then rest=$(gc_size_kb "$dir"); else rest=$((total-old)); fi
-  if (( rest > ${HQ_GC_GO_GB:-10}*1048576 )); then
-    GC_PLANNED_KB=$((GC_PLANNED_KB+rest))
-    janitor_action "clear go build cache $dir ($(gc_human "$rest") > ${HQ_GC_GO_GB:-10}G after trim)" gc_remove_dir "$dir" || true
+  local dir=$GC_CACHE/go-build old
+  gc_cache_dir "$dir" || return 0
+  if ! old=$(gc_go_old "$dir" -printf '%k\n' | external awk '{s+=$1} END{print s+0}'); then
+    report_item go-scan 'skip Go build cache: age scan failed' "$dir"
+    return 0
   fi
+  GC_PLANNED_KB=$((GC_PLANNED_KB+old))
+  janitor_action "trim go build cache $dir ($(gc_human "$old"))" gc_go_trim "$dir" || true
 }
 
 # Report only: long-running orphans (PPID 1) burning CPU, e.g. stray TUIs.
@@ -76,38 +91,61 @@ gc_orphans() {
 }
 
 gc_caches() {
-  local path builds
-  if builds=$(gc_active_builds); then
-    while IFS= read -r path; do
-      [[ -z $path ]] || report_item builds 'skip build caches: build running' "${path:0:120}"
-    done <<<"$builds"
-    return 0
-  fi
+  local path
+  gc_builds_idle 'build caches' "$GC_HOST_BUILDS" || return 0
   gc_go_cache
   for path in "$GC_CACHE"/*-target "$GC_CACHE"/tmp/go-build*; do
-    [[ -d $path && ! -L $path ]] || continue
+    [[ ${path##*/} != cargo-target ]] && gc_cache_dir "$path" || continue
     if ! gc_idle "$path"; then
       report_item recent "keep build dirs used <${HQ_GC_IDLE_MINUTES:-60}m" "$path"
     elif [[ $path == "$GC_CACHE"/tmp/* ]]; then gc_dir 'remove stale go temp' "$path"
     else gc_dir 'remove stale build target' "$path"; fi
   done
-  if type -P docker >/dev/null && command timeout 10 docker info >/dev/null 2>&1; then
-    janitor_action 'docker builder prune -f' command timeout 600 docker builder prune -f || true
-    janitor_action 'docker image prune -f (dangling only)' command timeout 600 docker image prune -f || true
-  fi
+}
+
+gc_docker_request() {
+  local seconds=$1 endpoint=$2
+  shift 2
+  command curl --disable --silent --show-error --fail --noproxy '*' --unix-socket "$GC_DOCKER_SOCKET" \
+    --max-time "$seconds" "http://localhost$endpoint" "$@"
+}
+
+gc_docker() {
+  local version minor budget_arg image_age=${HQ_GC_DOCKER_IMAGE_AGE_H:-168}
+  local build_age=${HQ_GC_DOCKER_BUILD_AGE_H:-168} build_gb=${HQ_GC_DOCKER_BUILD_GB:-20}
+  [[ -S $GC_DOCKER_SOCKET ]] && type -P curl >/dev/null || return 0
+  gc_builds_idle Docker "$GC_DOCKER_BUILDS" || return 0
+  # Use the engine socket directly so neither Docker contexts nor Buildx builders can redirect GC.
+  version=$(gc_docker_request 10 /version 2>/dev/null | jq -er '.ApiVersion') || return 0
+  [[ $version =~ ^1\.([1-9][0-9]{1,2})$ ]] || return 0
+  minor=${BASH_REMATCH[1]}
+  if (( minor >= 49 )); then budget_arg=max-used-space; else budget_arg=keep-storage; fi
+  janitor_action "prune Docker dangling images older than ${image_age}h" \
+    gc_docker_request 120 "/v$version/images/prune" --request POST --get \
+    --data-urlencode "filters={\"dangling\":[\"true\"],\"until\":[\"${image_age}h\"]}" || true
+  janitor_action "prune Docker BuildKit cache unused for ${build_age}h above ${build_gb} GiB" \
+    gc_docker_request 120 "/v$version/build/prune" --request POST --get \
+    --data-urlencode "filters={\"until\":[\"${build_age}h\"]}" \
+    --data-urlencode "$budget_arg=$((build_gb*1073741824))" || true
 }
 
 gc_worktrees() {
+  local status
   # Same checks as the janitor (clean, merged, unlocked, idle, no live cwd),
   # including process cwds of non-Claude agents. Skipped while janitor runs.
   HQ_ACTION=janitor
   if ! janitor_state; then report_item janitor 'skip worktrees: janitor running' 'next timer run covers them'; return 0; fi
-  janitor_load
+  janitor_load worktrees || {
+    status=$?
+    report_item metadata 'skip worktrees: metadata unavailable' "metadata exited $status" '' true
+    if $JANITOR_APPLY; then janitor_log failed "worktree metadata (exit $status); cleanup skipped"; fi
+    return "$status"
+  }
   janitor_worktrees
 }
 
 gc() {
-  local apply=false verbose=false force=false used_before state_dir go_kb=-1 reason key
+  local apply=false verbose=false force=false used_before state_dir go_kb=-1 reason key status=0
   local -a args=(gc)
   while (( $# )); do
     case $1 in
@@ -128,7 +166,16 @@ gc() {
   for key in HQ_GC_DISK_PCT HQ_GC_GO_GB HQ_GC_GO_AGE_H HQ_GC_IDLE_MINUTES HQ_GC_ORPHAN_HOURS HQ_GC_ORPHAN_CPU; do
     [[ ${!key:-0} =~ ^[0-9]+$ ]] || die "$key must be a nonnegative integer"
   done
+  for key in HQ_GC_DOCKER_IMAGE_AGE_H HQ_GC_DOCKER_BUILD_AGE_H HQ_GC_DOCKER_BUILD_GB; do
+    [[ ${!key:-1} =~ ^[1-9][0-9]{0,5}$ ]] || die "$key must be a positive integer up to 999999"
+  done
+  GC_DOCKER_SOCKET=${HQ_GC_DOCKER_SOCKET:-/var/run/docker.sock}
+  [[ $GC_DOCKER_SOCKET == /* ]] || die 'HQ_GC_DOCKER_SOCKET must be an absolute socket path'
+  GC_DOCKER_BUILDS='^([^ ]*/)?(docker( compose| buildx)?|docker-compose|docker-buildx) (build|bake)( |$)'
+  GC_HOST_BUILDS='^([^ ]*/)?((cargo|rustc)( |$)|go (build|test|run|install|vet|generate)( |$))'"|$GC_DOCKER_BUILDS"
   GC_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
+  while [[ $GC_CACHE == */ && $GC_CACHE != / ]]; do GC_CACHE=${GC_CACHE%/}; done
+  [[ $GC_CACHE == /* && $GC_CACHE != / ]] || die 'cache directory must be a non-root absolute path'
   [[ ! -L $GC_CACHE ]] || die 'refusing symlinked cache directory'
   GC_CUTOFF=$((NOW-${HQ_GC_IDLE_MINUTES:-60}*60))
   GC_PLANNED_KB=0
@@ -136,7 +183,7 @@ gc() {
   if $force; then reason=forced
   elif (( DISK_USE >= ${HQ_GC_DISK_PCT:-70} )); then reason="disk ${DISK_USE}% >= ${HQ_GC_DISK_PCT:-70}%"
   else
-    if [[ -d $GC_CACHE/go-build ]]; then go_kb=$(gc_size_kb "$GC_CACHE/go-build"); fi
+    if gc_cache_dir "$GC_CACHE/go-build"; then go_kb=$(gc_size_kb "$GC_CACHE/go-build"); fi
     if (( go_kb > ${HQ_GC_GO_GB:-10}*1048576 )); then reason="go-build $(gc_human "$go_kb") > ${HQ_GC_GO_GB:-10}G"
     else
       printf 'GC skipped: disk %s%% < %s%%; go-build %s <= %sG\n' "$DISK_USE" "${HQ_GC_DISK_PCT:-70}" \
@@ -161,8 +208,9 @@ gc() {
   if ! $verbose; then printf ' · up to 3 samples/rule; -v for all'; fi
   printf '\n'
   if $apply; then janitor_log gc "start: $reason"; fi
+  gc_docker
   gc_caches
-  gc_worktrees
+  gc_worktrees || status=$?
   report_render
   gc_orphans
   if $apply; then
@@ -171,6 +219,7 @@ gc() {
     janitor_log gc "$reason"
     printf 'GC %s\n' "$reason"
   else
-    printf 'GC would free about %s from listed directories, plus docker caches\n' "$(gc_human "$GC_PLANNED_KB")"
+    printf 'GC would free about %s from listed cache directories\n' "$(gc_human "$GC_PLANNED_KB")"
   fi
+  return "$status"
 }

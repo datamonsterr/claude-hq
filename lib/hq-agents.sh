@@ -2,22 +2,23 @@
 # One metadata walk and one join, regardless of the number of sessions/projects.
 load_activity_index() {
   [[ ${ACTIVITY_LOADED:-false} != true ]] || return 0
-  local root=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects index='{}' ids
-  ACTIVITY_LOADED=true
-  ids=$(jq '[.[].sessionId // empty]' <<<"$ALL_AGENTS")
-  if [[ -d $root ]]; then
+  local root=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects index='{}' ids joined status
+  ids=$(jq '[.[].sessionId // empty]' <<<"$ALL_AGENTS") || return
+  if [[ $ids != '[]' && -d $root ]]; then
     # NUL records preserve filename boundaries. Never open transcript contents.
-    if ! index=$(external find -P "$root" -mindepth 2 -maxdepth 2 -type f \
+    index=$(external find -P "$root" -mindepth 2 -maxdepth 2 -type f \
         -name '*.jsonl' -printf '%T@\t%f\0' | jq -Rsc --argjson ids "$ids" '
         (reduce $ids[] as $id ({}; .[$id]=true)) as $wanted |
         split("\u0000")|map(capture("^(?<time>[0-9.]+)\\t(?<id>[A-Za-z0-9_-]+)\\.jsonl$")?|
           select($wanted[.id]))|
-        reduce .[] as $r ({}; .[$r.id]=([(.[$r.id] // 0),($r.time|tonumber|floor)]|max))'); then
-      die 'transcript metadata scan failed; no session actions were taken'
-    fi
+        reduce .[] as $r ({}; .[$r.id]=([(.[$r.id] // 0),($r.time|tonumber|floor)]|max))') || {
+      status=$?; printf 'hq: transcript metadata scan failed (exit %s)\n' "$status" >&2; return "$status";
+    }
   fi
-  ALL_AGENTS=$(jq --argjson times "$index" '
-    map(. + {lastActivity:($times[.sessionId // ""] // ((.startedAt // 0)/1000|floor))})' <<<"$ALL_AGENTS")
+  joined=$(jq --argjson times "$index" '
+    map(. + {lastActivity:($times[.sessionId // ""] // ((.startedAt // 0)/1000|floor))})' <<<"$ALL_AGENTS") || return
+  ALL_AGENTS=$joined
+  ACTIVITY_LOADED=true
 }
 
 # Globals below are consumed by hq-capacity.sh.

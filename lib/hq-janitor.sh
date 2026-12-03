@@ -44,11 +44,19 @@ load_janitor_ancestors() {
 janitor_protected_session() {
   local pid=$1 cwd=$2 canonical
   [[ ! ${JANITOR_ANCESTORS[$pid]+yes} ]] || return 0
-  [[ $cwd != "$HQ_DIR" && $cwd != "$HQ_DIR/"* ]] || return 0
+  janitor_checkout_contains "$cwd" && return 0
   if [[ -d $cwd ]]; then
     canonical=$(cd -P -- "$cwd" && pwd) || return 0
-    [[ $canonical != "$HQ_DIR" && $canonical != "$HQ_DIR/"* ]] || return 0
+    janitor_checkout_contains "$canonical" && return 0
   fi
+  return 1
+}
+
+janitor_checkout_contains() {
+  local path=$1 checkout
+  for checkout in "$HQ_DIR" "${JANITOR_PROTECTED_CHECKOUT:-}"; do
+    [[ -n $checkout && ( $path == "$checkout" || $path == "$checkout/"* ) ]] && return 0
+  done
   return 1
 }
 
@@ -69,8 +77,11 @@ janitor_remove_session() {
 }
 
 protected_memory() {
-  local path=$1
-  [[ $path == "$HQ_DIR/memory" || $path == "$HQ_DIR/memory/"* || "$HQ_DIR/memory" == "$path/"* ]]
+  local path=$1 checkout
+  for checkout in "$HQ_DIR" "${JANITOR_PROTECTED_CHECKOUT:-}"; do
+    [[ -n $checkout && ( $path == "$checkout/memory" || $path == "$checkout/memory/"* || "$checkout/memory" == "$path/"* ) ]] && return 0
+  done
+  return 1
 }
 
 has_live_cwd() {
@@ -283,28 +294,42 @@ janitor_state() {
 }
 
 janitor_load() {
-  local settings key
-  load_janitor_ancestors
+  local scope=${1:-all} settings key live_cwds live_ids
+  JANITOR_PROTECTED_CHECKOUT=
+  if [[ -n ${HQ_JANITOR_PROTECTED_CHECKOUT:-} ]]; then
+    if [[ $HQ_JANITOR_PROTECTED_CHECKOUT != /* ]]; then
+      printf 'hq: HQ_JANITOR_PROTECTED_CHECKOUT must be an absolute path\n' >&2; return 1
+    fi
+    JANITOR_PROTECTED_CHECKOUT=$(cd -P -- "$HQ_JANITOR_PROTECTED_CHECKOUT" && pwd) || {
+      printf 'hq: HQ_JANITOR_PROTECTED_CHECKOUT must resolve to a directory\n' >&2; return 1;
+    }
+  fi
   settings=$(jq -nr --arg 'done' "${HQ_DONE_HOURS:-2}" --arg idle "${HQ_IDLE_HOURS:-12}" \
     --arg interactive "${HQ_INTERACTIVE_HOURS:-72}" --arg worktree "${HQ_WORKTREE_HOURS:-1}" \
     --arg tmp "${HQ_TMP_DAYS:-3}" --arg systemTmp "${HQ_SYSTEM_TMP_DAYS:-2}" '
     [$done,$idle,$interactive,$worktree,$tmp,$systemTmp]|map(tonumber)|
     if any(.[]; .<0) then error("janitor ages must be nonnegative") else
-    [.[0]*3600,.[1]*3600,.[2]*3600,.[3]*3600,.[4]*86400,.[5]*86400]|map(floor)|@tsv end')
-  read -r DONE_SECONDS IDLE_SECONDS INTERACTIVE_SECONDS key TMP_SECONDS SYSTEM_TMP_SECONDS <<<"$settings"
+    [.[0]*3600,.[1]*3600,.[2]*3600,.[3]*3600,.[4]*86400,.[5]*86400]|map(floor)|@tsv end') || return
+  read -r DONE_SECONDS IDLE_SECONDS INTERACTIVE_SECONDS key TMP_SECONDS SYSTEM_TMP_SECONDS <<<"$settings" || return
   WORKTREE_CUTOFF=$((NOW-key))
-  load_agents all
-  load_activity_index
-  mapfile -t LIVE_CWDS < <(jq -r '.[]|select(.state!="done" and .state!="completed" and .state!="stopped")|.cwd // empty' <<<"$ALL_AGENTS")
+  load_agents all || return
+  if [[ $scope == all ]]; then
+    load_janitor_ancestors
+    load_activity_index || return
+    live_ids=$(jq -r '.[]|select(.state!="done" and .state!="completed" and .state!="stopped")|(.sessionId // empty),(.id // empty)' <<<"$ALL_AGENTS") || return
+    mapfile -t LIVE_IDS < <(printf '%s' "$live_ids")
+  fi
+  live_cwds=$(jq -r '.[]|select(.state!="done" and .state!="completed" and .state!="stopped")|.cwd // empty' <<<"$ALL_AGENTS") || return
+  mapfile -t LIVE_CWDS < <(printf '%s' "$live_cwds")
   # Any process cwd (codex, opencode, agy, shells, builds) also pins a worktree.
   mapfile -t -O "${#LIVE_CWDS[@]}" LIVE_CWDS < <(external find "${HQ_PROC_ROOT:-/proc}" -maxdepth 2 -mindepth 2 -name cwd -printf '%l\n' 2>/dev/null | external sort -u)
-  discover; scan_repos
-  mapfile -t LIVE_IDS < <(jq -r '.[]|select(.state!="done" and .state!="completed" and .state!="stopped")|(.sessionId // empty),(.id // empty)' <<<"$ALL_AGENTS")
+  discover
+  scan_repos || return
   WORKTREE_ROWS=$(jq -r '.[]|. as $p|.worktrees[]|[.path,.dirty,.merged,(.path==$p.path)]|@tsv' <<<"$REPO_DATA")
 }
 
 janitor() {
-  local apply=false verbose=false status=0 key
+  local apply=false verbose=false status=0 gc_status=0 key
   local -a args=(janitor)
   while (( $# )); do
     case $1 in --apply) apply=true ;; -v|--verbose) verbose=true ;; *) die 'usage: hq janitor [--apply] [-v]' ;; esac
@@ -317,7 +342,8 @@ janitor() {
     timeout --kill-after=5 "${HQ_JANITOR_TIMEOUT:-120}" nice -n 19 ionice -c3 \
       env HQ_JANITOR_CONTEXT=1 "$HQ_DIR/bin/hq" "${args[@]}" || status=$?
     # Build caches and worktrees left by any agent type; gated, own lock and timeout.
-    if $apply; then "$HQ_DIR/bin/hq" gc "${args[@]:1}" || true; fi
+    if $apply; then "$HQ_DIR/bin/hq" gc "${args[@]:1}" || gc_status=$?; fi
+    if (( status == 0 )); then status=$gc_status; fi
     exit "$status"
   fi
   JANITOR_APPLY=$apply
@@ -326,7 +352,11 @@ janitor() {
   REPORT_VERBOSE=$verbose
   report_init
   if ! janitor_state; then printf 'janitor: another run holds the lock\n'; return 0; fi
-  janitor_load
+  janitor_load || {
+    status=$?
+    if $apply; then janitor_log failed "janitor metadata (exit $status); cleanup skipped"; fi
+    return "$status"
+  }
   printf 'Janitor %s' "$(if $apply; then printf apply; else printf dry-run; fi)"
   if ! $verbose; then printf ' · up to 3 samples/rule; -v for all'; fi
   printf '\n'

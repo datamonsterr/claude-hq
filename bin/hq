@@ -62,11 +62,16 @@ EOF
 }
 
 load_agents() {
-  need claude
+  local data status
+  if ! type -P claude >/dev/null; then printf 'hq: missing dependency: claude\n' >&2; return 1; fi
   if [[ -z $ALL_AGENTS ]]; then
-    ALL_AGENTS=$(claude agents --json --all) || die 'claude agents failed'
-    jq -e 'type == "array" and all(.[]; type == "object")' <<<"$ALL_AGENTS" >/dev/null \
-      || die 'claude agents returned invalid JSON'
+    data=$(claude agents --json --all) || {
+      status=$?; printf 'hq: claude agents failed (exit %s)\n' "$status" >&2; return "$status";
+    }
+    jq -e 'type == "array" and all(.[]; type == "object")' <<<"$data" >/dev/null || {
+      printf 'hq: claude agents output validation failed\n' >&2; return 1;
+    }
+    ALL_AGENTS=$data
   fi
   AGENTS=$ALL_AGENTS
   if [[ ${1:-} != all ]]; then

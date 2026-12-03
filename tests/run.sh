@@ -15,7 +15,10 @@ export BESZEL_URL='' BESZEL_EMAIL='' BESZEL_PASSWORD=''
 # Legacy report fixtures opt out; the dedicated default-policy case unsets this.
 export HQ_JANITOR_STOP_INTERACTIVE=0
 unset HQ_INTERACTIVE_HOURS
+unset HQ_JANITOR_PROTECTED_CHECKOUT HQ_GC_DOCKER_IMAGE_AGE_H HQ_GC_DOCKER_BUILD_AGE_H HQ_GC_DOCKER_BUILD_GB
 export CALL_LOG=$fixture/claude-calls.jsonl CURL_LOG=$fixture/curl-calls.jsonl
+export DOCKER_LOG=$fixture/docker-calls.jsonl HQ_GC_DOCKER_SOCKET=$fixture/docker.sock
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$HQ_GC_DOCKER_SOCKET"
 export AGENTS_FILE=$fixture/agents.json
 export SYSTEMS_FILE=$fixture/systems.json ALERTS_FILE=$fixture/alerts.json
 export SIGNAL_LOG=$fixture/signals
@@ -51,6 +54,13 @@ STUB
 cat >"$fixture/stubs/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ " $* " == *' --unix-socket '* ]]; then
+  jq -cn --args '$ARGS.positional' -- "$@" >>"$DOCKER_LOG"
+  [[ ${DOCKER_DOWN:-0} != 1 ]] || exit 7
+  if [[ " $* " == *' http://localhost/version '* ]]; then printf '{"ApiVersion":"%s"}\n' "${DOCKER_API_VERSION_FIXTURE:-1.52}"
+  else printf '{"SpaceReclaimed":0}\n'; fi
+  exit 0
+fi
 jq -cn --args '$ARGS.positional' -- "$@" >>"$CURL_LOG"
 [[ ${CURL_FAIL:-0} != 1 ]] || exit 22
 case " $* " in
@@ -121,6 +131,8 @@ if [[ ${TRACE_ANCESTORS:-0} == 1 && ! -f $HQ_PROC_ROOT/$$/status ]]; then
   printf 'PPid:\t%s\n' "$PPID" >"$HQ_PROC_ROOT/$$/status"
 fi
 if [[ ${FAIL_REPO_SCAN:-0} == 1 && " $* " == *' _scan-repo '* ]]; then exit 124; fi
+if [[ ${AGENTS_TIMEOUT:-0} == 1 && " $* " == *' claude agents '* ]]; then exit 124; fi
+if [[ ${TRANSCRIPT_TIMEOUT:-0} == 1 && " $* " == *' find -P '*'/projects '*"*.jsonl"* ]]; then exit 124; fi
 exec "$REAL_TIMEOUT" "$@"
 STUB
 cat >"$fixture/stubs/systemctl" <<'STUB'
@@ -129,7 +141,6 @@ cat >"$fixture/stubs/systemctl" <<'STUB'
 if [[ ${FAILED_UNITS:-0} == 1 ]]; then printf 'fixture.service loaded failed failed Fixture\n'; fi
 exit 0
 STUB
-export DOCKER_LOG=$fixture/docker-calls
 : >"$DOCKER_LOG"
 cat >"$fixture/stubs/ps" <<'STUB'
 #!/usr/bin/env bash
@@ -137,15 +148,15 @@ cat >"$fixture/stubs/ps" <<'STUB'
 STUB
 cat >"$fixture/stubs/pgrep" <<'STUB'
 #!/usr/bin/env bash
-[[ -n ${BUILD_PROCS:-} ]] || exit 1
-printf '%s\n' "$BUILD_PROCS"
-STUB
-cat >"$fixture/stubs/docker" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$DOCKER_LOG"
-[[ ${DOCKER_DOWN:-0} != 1 ]] || exit 1
-[[ $1 != info ]] || exit 0
-printf 'Total reclaimed space: 0B\n'
+status=1
+pattern=${*: -1}
+while read -r pid args; do
+  if [[ $args =~ $pattern ]]; then
+    printf '%s %s\n' "$pid" "$args"
+    status=0
+  fi
+done <<<"${BUILD_PROCS:-}"
+exit "$status"
 STUB
 cat >"$fixture/stubs/hq" <<'STUB'
 #!/usr/bin/env bash
@@ -533,6 +544,23 @@ HQ_ROOTS="$janitor_root" AGENTS_FILE="$fixture/interactive-agents.json" TMPDIR="
 [[ -f $checkout/memory/session-stale/file ]] || fail 'HQ memory touched'
 ok 'janitor: interactive enable, exclusive lock, HQ memory protected'
 
+# A pinned installation also protects the original checkout and its memory.
+user_checkout=$HOME/user-hq
+user_alias=$HOME/user-hq-alias
+mkdir -p "$user_checkout/memory/session-old" "$user_checkout/pinned-session" "$checkout/pinned-session"
+ln -s "$user_checkout" "$user_alias"
+touch -d '5 days ago' "$user_checkout/memory/session-old" "$user_checkout/memory/session-old/keep"
+jq -n --arg running "$checkout" --arg user "$user_checkout" --arg alias "$user_alias" \
+  --argjson started "$(((now-100*3600)*1000))" '
+  [$running,$user,$alias]|to_entries|map({pid:(900150+.key),sessionId:("pinned-"+(.key|tostring)),
+    kind:"interactive",status:"idle",cwd:(.value+"/pinned-session"),startedAt:$started})' >"$fixture/pinned-agents.json"
+signals_before=$(wc -l <"$SIGNAL_LOG")
+out=$(HQ_JANITOR_PROTECTED_CHECKOUT="$user_alias" HQ_JANITOR_STOP_INTERACTIVE=1 HQ_ROOTS="$HOME/missing" \
+  AGENTS_FILE="$fixture/pinned-agents.json" TMPDIR="$user_checkout/memory" "$checkout/bin/hq" janitor --apply)
+contains "$out" 'keep HQ/ancestor sessions: 3'
+[[ $(wc -l <"$SIGNAL_LOG") == "$signals_before" && -f $user_checkout/memory/session-old/keep ]] || fail 'pinned janitor touched protected sessions or memory'
+ok 'janitor: pinned checkout preserves both HQ checkouts, including canonical aliases and memory'
+
 # A worktree bucket can be the only project entry under a configured root.
 linked_root=$HOME/linked-projects
 init_repo "$HOME/linked-main"
@@ -671,25 +699,37 @@ out=$(HQ_ROOTS="$HOME/missing" AGENTS_FILE="$fixture/idle-agents.json" TMPDIR="$
 contains "$(cat "$XDG_STATE_HOME/claude-hq/janitor.log")" 'report: idle interactive stress-idle-53'
 ok 'reports: 54 idle + 132 branches grouped with <=3 samples, -v/JSON full, RSS and refusal guidance'
 
-# gc: build caches and worktrees under fixture HOME only; docker and pgrep are stubs.
+# gc: fixture HOME, a local socket path, stubbed Docker requests and process scans.
 cache=$XDG_CACHE_HOME
 [[ $cache == "$fixture"/* ]] || fail "gc tests need a fixture cache, got $cache"
 gc_root=$HOME/gc-projects
 gc_reset() {
   rm -rf -- "$cache" "$fixture/outside"
-  mkdir -p "$cache/go-build/00" "$cache/go-build/01" "$cache/old-target/debug" "$cache/fresh-target" "$cache/tmp/go-build111/b001" \
+  mkdir -p "$cache/go-build/00" "$cache/go-build/01" "$cache/cargo-target/debug" "$cache/old-target/debug" "$cache/fresh-target" "$cache/tmp/go-build111/b001" \
     "$cache/tmp/go-build222" "$cache/keep" "$fixture/outside/linked-target"
   head -c 8192 /dev/zero >"$cache/go-build/00/entry-d"
   head -c 8192 /dev/zero >"$cache/go-build/01/unused-d"
   touch -d '30 hours ago' "$cache/go-build/01/unused-d"
-  printf 'x\n' | tee "$cache/old-target/debug/bin" "$cache/fresh-target/bin" "$cache/tmp/go-build111/b001/a" \
+  printf 'x\n' | tee "$cache/cargo-target/debug/bin" "$cache/old-target/debug/bin" "$cache/fresh-target/bin" "$cache/tmp/go-build111/b001/a" \
     "$cache/tmp/go-build222/a" "$cache/keep/file" "$fixture/outside/linked-target/file" >/dev/null
   ln -s "$fixture/outside/linked-target" "$cache/linked-target"
-  "$REAL_FIND" -P "$cache/old-target" "$cache/tmp/go-build111" "$fixture/outside" -exec touch -h -d '2 hours ago' {} +
+  "$REAL_FIND" -P "$cache/cargo-target" "$cache/old-target" "$cache/tmp/go-build111" "$fixture/outside" -exec touch -h -d '2 hours ago' {} +
   : >"$DOCKER_LOG"
 }
 gc_untouched() {
   [[ -f $cache/go-build/00/entry-d && -f $cache/go-build/01/unused-d && -d $cache/old-target && -d $cache/tmp/go-build111 ]] || fail "$1"
+}
+expect_docker() {
+  jq -es --arg socket "$HQ_GC_DOCKER_SOCKET" --arg mode "$1" --arg version "${2:-1.52}" \
+    --arg budget "${3:-max-used-space=21474836480}" --arg image_age "${4:-168}h" --arg build_age "${5:-168}h" '
+    def request($seconds; $path): ["--disable","--silent","--show-error","--fail","--noproxy","*",
+      "--unix-socket",$socket,"--max-time",$seconds,"http://localhost"+$path];
+    def prune($path; $filters): request("120"; "/v"+$version+$path) +
+      ["--request","POST","--get","--data-urlencode","filters="+($filters|tojson)];
+    . == ([request("10"; "/version")] + if $mode=="apply" then
+      [prune("/images/prune"; {dangling:["true"],until:[$image_age]}),
+       (prune("/build/prune"; {until:[$build_age]}) + ["--data-urlencode",$budget])] else [] end)
+  ' "$DOCKER_LOG" >/dev/null || fail "unexpected Docker requests: $(cat "$DOCKER_LOG")"
 }
 gc_reset
 out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=50 hq gc --apply)
@@ -699,51 +739,75 @@ gc_untouched 'gc below thresholds deleted caches'
 out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=50 HQ_GC_GO_GB=0 hq gc)
 contains "$out" 'GC dry-run · go-build'
 contains "$out" "plan: trim go build cache $cache/go-build ("
-contains "$out" "plan: clear go build cache $cache/go-build"
 contains "$out" "plan: remove stale build target $cache/old-target"
 contains "$out" "plan: remove stale go temp $cache/tmp/go-build111"
-contains "$out" 'plan: docker builder prune -f'
-contains "$out" 'plan: docker image prune -f (dangling only)'
+contains "$out" 'plan: prune Docker dangling images older than 168h'
+contains "$out" 'plan: prune Docker BuildKit cache unused for 168h above 20 GiB'
 contains "$out" "keep build dirs used <60m: 2"
-[[ $out != *linked-target* && $out != *"$cache/keep"* ]] || fail 'gc planned a symlinked or non-cache dir'
+[[ $out != *linked-target* && $out != *"$cache/keep"* && $out != *"$cache/cargo-target"* ]] || fail 'gc planned a shared, symlinked or non-cache dir'
 gc_untouched 'gc dry-run deleted caches'
-[[ $(cat "$DOCKER_LOG") == info ]] || fail 'gc dry-run pruned docker'
+expect_docker probe
+for build in '4242 cargo build --release' '4243 /fixture/bin/go test ./...'; do
+  : >"$DOCKER_LOG"
+  out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 BUILD_PROCS="$build" DOCKER_HOST=ssh://remote.invalid \
+    DOCKER_CONTEXT=remote BUILDX_BUILDER=remote hq gc --apply)
+  contains "$out" 'skip build caches: build running: 1'
+  contains "$out" "$build"
+  gc_untouched 'gc deleted filesystem caches during a host build'
+  expect_docker apply
+done
 : >"$DOCKER_LOG"
-out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 BUILD_PROCS='4242 cargo build --release' hq gc --apply)
-contains "$out" 'skip build caches: build running: 1'
-contains "$out" '4242 cargo build --release'
-gc_untouched 'gc deleted caches during a build'
-[[ ! -s $DOCKER_LOG ]] || fail 'gc touched docker during a build'
+out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 BUILD_PROCS='4244 docker buildx build .' hq gc --apply)
+contains "$out" 'skip Docker: build running: 1'
+gc_untouched 'gc deleted mounted filesystem build caches during a Docker build'
+[[ ! -s $DOCKER_LOG ]] || fail 'gc contacted Docker during a Docker build'
 out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply)
 contains "$out" 'GC apply · disk 85% >= 70%'
 contains "$out" "applied: trim go build cache $cache/go-build"
-[[ $out != *'clear go build cache'* ]] || fail 'gc wiped go-build under the size cap' 
 contains "$out" 'GC freed'
 [[ -f $cache/go-build/00/entry-d && ! -e $cache/go-build/01/unused-d ]] || fail 'gc did not trim only unused go-build entries'
 [[ ! -e $cache/old-target && ! -e $cache/tmp/go-build111 ]] || fail 'gc kept stale caches'
 [[ -f $cache/fresh-target/bin && -f $cache/tmp/go-build222/a && -f $cache/keep/file ]] || fail 'gc removed recent or unrelated dirs'
+[[ -f $cache/cargo-target/debug/bin ]] || fail 'gc removed shared Cargo target managed by dotfiles'
 [[ -L $cache/linked-target && -f $fixture/outside/linked-target/file ]] || fail 'gc followed a symlinked target'
-[[ $(cat "$DOCKER_LOG") == $'info\nbuilder prune -f\nimage prune -f' ]] || fail "gc docker calls: $(cat "$DOCKER_LOG")"
+expect_docker apply
 contains "$(cat "$XDG_STATE_HOME/claude-hq/janitor.log")" 'gc freed'
 contains "$(cat "$TIMEOUT_LOG")" '900 nice -n 19 ionice -c3 env HQ_JANITOR_CONTEXT=1'
 gc_reset
-out=$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 HQ_GC_GO_GB=0 hq gc --apply)
-contains "$out" "applied: clear go build cache $cache/go-build"
-[[ ! -e $cache/go-build ]] || fail 'gc kept go-build over the size cap after trim'
+mkdir -p "$fixture/mounted/go-build/00"
+touch -d '30 hours ago' "$fixture/mounted/go-build/00/entry-d"
+out=$(GOCACHE="$fixture/mounted/go-build" HQ_ROOTS="$gc_root" ROOT_DISK_PCT=50 HQ_GC_GO_GB=0 hq gc --apply)
+contains "$out" 'GC apply · go-build'
+[[ -f $cache/go-build/00/entry-d && ! -e $cache/go-build/01/unused-d ]] || fail 'gc did not trim only old legacy entries under size pressure'
+[[ -f $fixture/mounted/go-build/00/entry-d ]] || fail 'gc touched the configured Go cache on the other drive'
+gc_reset
+mv "$cache/go-build" "$fixture/outside/go-build"
+mv "$cache/tmp" "$fixture/outside/tmp"
+ln -s "$fixture/outside/go-build" "$cache/go-build"
+ln -s "$fixture/outside/tmp" "$cache/tmp"
+HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply >/dev/null
+[[ -f $fixture/outside/go-build/01/unused-d && -f $fixture/outside/tmp/go-build111/b001/a ]] || fail 'gc traversed a symlinked Go cache or scratch parent'
 out=$(PS_ROWS=$'4001 1 90000 99.5 superorchestrator tui --config-dir x\n4002 1 600 99.0 fresh-orphan\n4003 77 90000 99.0 child\n4004 1 90000 3.0 idle-daemon' \
   HQ_ROOTS="$gc_root" ROOT_DISK_PCT=50 hq gc)
 contains "$out" 'orphan (report only, not killed): pid 4001 cpu 99.5% up 25h: superorchestrator tui'
 [[ $out != *4002* && $out != *4003* && $out != *4004* ]] || fail 'gc reported young, parented or idle processes'
 gc_reset
 DOCKER_DOWN=1 HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply >/dev/null
-[[ $(cat "$DOCKER_LOG") == info ]] || fail 'gc pruned with docker unavailable'
+expect_docker probe
+: >"$DOCKER_LOG"
+touch "$fixture/socket-placeholder"
+HQ_GC_DOCKER_SOCKET="$fixture/socket-placeholder" HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply >/dev/null
+[[ ! -s $DOCKER_LOG ]] || fail 'gc probed an endpoint without a Unix socket'
+DOCKER_API_VERSION_FIXTURE=1.47 HQ_GC_DOCKER_IMAGE_AGE_H=72 HQ_GC_DOCKER_BUILD_AGE_H=48 \
+  HQ_GC_DOCKER_BUILD_GB=5 HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply >/dev/null
+expect_docker apply 1.47 keep-storage=5368709120 72 48
 exec 7>"$XDG_STATE_HOME/claude-hq/gc.lock"
 flock -n 7
 gc_reset
 contains "$(HQ_ROOTS="$gc_root" ROOT_DISK_PCT=85 hq gc --apply)" 'gc: another run holds the lock'
 gc_untouched 'locked gc deleted caches'
 exec 7>&-
-ok 'gc: gate, dry-run, build guard, go-build trim then cap wipe, stale-only targets, symlinks, docker, orphans, lock, log'
+ok 'gc: gate, dry-run, build guards, Go age-only trim, shared Cargo, symlinks, bounded local Docker, orphans, lock, log'
 
 # gc worktrees: only clean + merged + unlocked + idle + not used by any process.
 init_repo "$gc_root/app"
@@ -773,6 +837,33 @@ out=$(HQ_ROOTS="$gc_root" AGENTS_FILE="$fixture/gc-agents.json" ROOT_DISK_PCT=20
 contains "$out" 'Janitor apply'
 contains "$out" 'GC skipped: disk 20% < 70%'
 ok 'gc worktrees: dirty/ahead/locked/busy kept, janitor lock respected, janitor --apply runs gc'
+
+# Inject session metadata failures into the timer entry point while storage GC is eligible.
+git -C "$gc_root/app" worktree add -q -b so/metadata-live "$gc_root/app-wt/metadata-live"
+metadata_tmp="$fixture/metadata-tmp/session-metadata-live"
+mkdir -p "$metadata_tmp"
+"$REAL_FIND" -P "$gc_root/app-wt/metadata-live" "$metadata_tmp" -exec touch -h -d '4 days ago' {} +
+jq -n --arg cwd "$gc_root/app-wt/metadata-live" --argjson start "$(((now-100000)*1000))" \
+  '[{id:"metadata-live",sessionId:"session-metadata-live",kind:"background",state:"waiting",pid:999999,cwd:$cwd,startedAt:$start}]' >"$fixture/metadata-agents.json"
+signals_before=$(wc -l <"$SIGNAL_LOG")
+for failure in AGENTS_FAIL AGENTS_TIMEOUT TRANSCRIPT_TIMEOUT; do
+  gc_reset
+  expected_status=124
+  if [[ $failure == AGENTS_FAIL ]]; then expected_status=1; fi
+  if out=$(env "$failure=1" HQ_ROOTS="$gc_root" AGENTS_FILE="$fixture/metadata-agents.json" \
+    TMPDIR="$fixture/metadata-tmp" ROOT_DISK_PCT=85 hq janitor --apply 2>&1); then
+    fail "janitor hid $failure"
+  else
+    [[ $? == "$expected_status" ]] || fail "janitor changed the exit status for $failure"
+  fi
+  if [[ $failure == TRANSCRIPT_TIMEOUT ]]; then contains "$out" 'transcript metadata scan failed (exit 124)';
+  else contains "$out" "claude agents failed (exit $expected_status)"; fi
+  contains "$(cat "$XDG_STATE_HOME/claude-hq/janitor.log")" "failed janitor metadata (exit $expected_status)"
+  contains "$out" 'GC freed'
+  [[ ! -e $cache/old-target && -d $gc_root/app-wt/metadata-live && -d $metadata_tmp ]] || fail "janitor handled $failure unsafely"
+  [[ $(wc -l <"$SIGNAL_LOG") == "$signals_before" ]] || fail "janitor signalled during $failure"
+done
+ok 'janitor: agent failure and metadata timeouts stay visible, preserve live work, and allow storage GC'
 
 # Profile every command using fixture data; spawn/stop never reach a real session.
 for action in projects sessions cleanup health capacity brief janitor gc memory spawn stop; do
